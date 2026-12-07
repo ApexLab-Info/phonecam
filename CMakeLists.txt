@@ -1,39 +1,28 @@
-cmake_minimum_required(VERSION 3.28...3.30)
+# ---------------------------------------------------------------------------
+# Cambios para el CMakeLists.txt de obs-plugintemplate (https://github.com/obsproject/obs-plugintemplate)
+#
+# 1) Copia la carpeta plugin/src/ de este proyecto sobre src/ de la plantilla
+#    (y NO compiles el plugin-main.c original de la plantilla).
+# 2) En su CMakeLists.txt, sustituye la línea
+#        target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c)
+#    por el bloque de abajo. Si tu versión de la plantilla ya añade src/plugin-support.c,
+#    déjalo como está.
+# ---------------------------------------------------------------------------
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/common/bootstrap.cmake" NO_POLICY_SCOPE)
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE
+  src/plugin-main.cpp
+  src/video-decoder.cpp)
 
-project(${_name} VERSION ${_version})
+# FFmpeg: lo trae el paquete de dependencias de OBS que descarga la plantilla (.deps/).
+find_path(PC_AVCODEC_INCLUDE_DIR libavcodec/avcodec.h REQUIRED)
+find_library(PC_AVCODEC_LIB avcodec REQUIRED)
+find_library(PC_AVUTIL_LIB avutil REQUIRED)
 
-option(ENABLE_FRONTEND_API "Use obs-frontend-api for UI functionality" OFF)
-option(ENABLE_QT "Use Qt functionality" OFF)
+target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${PC_AVCODEC_INCLUDE_DIR})
+target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ${PC_AVCODEC_LIB} ${PC_AVUTIL_LIB})
 
-include(compilerconfig)
-include(defaults)
-include(helpers)
-
-add_library(${CMAKE_PROJECT_NAME} MODULE)
-
-find_package(libobs REQUIRED)
-target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::libobs)
-
-if(ENABLE_FRONTEND_API)
-  find_package(obs-frontend-api REQUIRED)
-  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::obs-frontend-api)
+if(WIN32)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ws2_32)
 endif()
 
-if(ENABLE_QT)
-  find_package(Qt6 COMPONENTS Widgets Core)
-  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Core Qt6::Widgets)
-  target_compile_options(
-    ${CMAKE_PROJECT_NAME}
-    PRIVATE $<$<C_COMPILER_ID:Clang,AppleClang>:-Wno-quoted-include-in-framework-header -Wno-comma>
-  )
-  set_target_properties(
-    ${CMAKE_PROJECT_NAME}
-    PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON
-  )
-endif()
-
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c)
-
-set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
+set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
