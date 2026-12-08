@@ -35,7 +35,10 @@ if(ENABLE_QT)
 endif()
 
 # --- PhoneCam ---------------------------------------------------------------
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.cpp src/video-decoder.cpp)
+target_sources(
+  ${CMAKE_PROJECT_NAME}
+  PRIVATE src/plugin-main.cpp src/video-decoder.cpp src/decode-worker.cpp
+)
 
 # FFmpeg: viene en el paquete de dependencias de OBS que descarga la plantilla (.deps/).
 find_path(PC_AVCODEC_INCLUDE_DIR libavcodec/avcodec.h REQUIRED)

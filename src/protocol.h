@@ -24,7 +24,9 @@ enum PacketType : uint8_t {
 	kConfig = 2,
 	kVideo = 3,
 	kPing = 4,
-	kControl = 5, // PC -> móvil: ajustes de transmisión elegidos en OBS
+	kControl = 5,     // PC -> móvil: ajustes de transmisión elegidos en OBS
+	kCameras = 6,     // móvil -> PC: lista de cámaras ("id\tetiqueta\n" por línea)
+	kKeyframeReq = 7, // PC -> móvil: "mándame un keyframe ya" (se atrasó la decodificación)
 };
 
 enum : uint8_t { kFlagKeyframe = 1 };

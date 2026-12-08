@@ -1,19 +1,23 @@
 // PhoneCam: fuente de vídeo de OBS que recibe H.264/HEVC por TCP desde la app Android.
 //
-// Flujo:  app (MediaCodec) --TCP--> [hilo de red] --> libavcodec --> obs_source_output_video
+// Flujo:  app (MediaCodec) --TCP--> [hilo de red] --cola--> [hilo de decodificación] --> OBS
 // La fuente es asíncrona y "sin buffer": OBS muestra siempre el último frame recibido.
+// Por el mismo socket, el plugin le manda al móvil los ajustes elegidos en OBS (CONTROL).
 
 #include <obs-module.h>
 #include <obs-config.h>
 #include <util/platform.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -21,9 +25,9 @@ extern "C" {
 #include <libavutil/pixfmt.h>
 }
 
+#include "decode-worker.h"
 #include "net.h"
 #include "protocol.h"
-#include "video-decoder.h"
 
 OBS_DECLARE_MODULE()
 
@@ -36,19 +40,31 @@ MODULE_EXPORT const char *obs_module_description(void)
 static const char *kSourceId = "phonecam_source";
 static const int kDefaultPort = 5600;
 
-// Ajustes que se eligen en OBS y se envían al móvil.
+// Ajustes que se eligen en OBS. Los primeros se envían al móvil; los dos últimos son solo del PC.
 struct stream_settings {
 	int codec = pc::kCodecH264;
 	int width = 1920;
 	int height = 1080;
 	int fps = 30;
 	int bitrate_kbps = 20000;
+
+	std::string camera_id; // "" = automática (cámara trasera principal)
+	int zoom_x10 = 10;     // 10 = 1.0x
+	bool stabilization = false;
+	int exposure = 0; // pasos de compensación (normalmente 1/3 EV)
+	int keyint_s = 1;
+	bool vbr = false;
+
+	bool hw_decode = true; // decodificar en la GPU
+	int backlog_ms = 100;  // atraso máximo tolerado en la cola de decodificación
 };
 
 static bool same_settings(const stream_settings &a, const stream_settings &b)
 {
 	return a.codec == b.codec && a.width == b.width && a.height == b.height && a.fps == b.fps &&
-	       a.bitrate_kbps == b.bitrate_kbps;
+	       a.bitrate_kbps == b.bitrate_kbps && a.camera_id == b.camera_id && a.zoom_x10 == b.zoom_x10 &&
+	       a.stabilization == b.stabilization && a.exposure == b.exposure && a.keyint_s == b.keyint_s &&
+	       a.vbr == b.vbr && a.hw_decode == b.hw_decode && a.backlog_ms == b.backlog_ms;
 }
 
 struct phonecam_source {
@@ -60,6 +76,9 @@ struct phonecam_source {
 	stream_settings cfg;                  // protegido por cfg_mutex
 	std::atomic<uint32_t> cfg_version{1}; // sube cada vez que cfg cambia
 
+	std::mutex cams_mutex;
+	std::vector<std::pair<std::string, std::string>> cams; // (id, etiqueta) que informa el móvil
+
 	std::atomic<bool> running{false};
 	std::thread thread;
 
@@ -67,6 +86,7 @@ struct phonecam_source {
 	socket_t listen_sock = PC_INVALID_SOCKET;
 	uint32_t sent_version = 0; // última versión de cfg enviada al móvil conectado
 	bool control_ok = false;   // true tras un HELLO válido
+	DecodeWorker *worker = nullptr;
 };
 
 // ---------------------------------------------------------------- red
@@ -132,12 +152,56 @@ static bool send_all(socket_t c, const uint8_t *p, size_t n)
 	return true;
 }
 
-// Si en OBS han cambiado los ajustes (o el móvil acaba de conectar), se los manda al móvil.
-// CONTROL: u8 codec, u8 reservado, u16 ancho, u16 alto, u16 fps, u32 bitrate en kbps.
+static void write_header(uint8_t *b, uint8_t type, uint32_t length)
+{
+	memset(b, 0, pc::kHeaderSize);
+	b[0] = 'P';
+	b[1] = 'C';
+	b[2] = pc::kVersion;
+	b[3] = type;
+	pc::wr32(b + 8, length);
+}
+
+// CONTROL: u8 codec, u8 0, u16 ancho, u16 alto, u16 fps, u32 bitrate (kbps),
+//          u8 keyframe cada N s, u8 flags (bit0 estabilización, bit1 VBR), i8 exposición,
+//          u8 zoom x10, u8 longitud del id de cámara + id (ASCII).
+static std::vector<uint8_t> build_control(const stream_settings &cfg)
+{
+	const size_t cam_len = std::min<size_t>(cfg.camera_id.size(), 64);
+	const size_t payload_len = 17 + cam_len;
+	std::vector<uint8_t> b(pc::kHeaderSize + payload_len, 0);
+	write_header(b.data(), pc::kControl, static_cast<uint32_t>(payload_len));
+	uint8_t *p = b.data() + pc::kHeaderSize;
+	p[0] = static_cast<uint8_t>(cfg.codec);
+	pc::wr16(p + 2, static_cast<uint16_t>(cfg.width));
+	pc::wr16(p + 4, static_cast<uint16_t>(cfg.height));
+	pc::wr16(p + 6, static_cast<uint16_t>(cfg.fps));
+	pc::wr32(p + 8, static_cast<uint32_t>(cfg.bitrate_kbps));
+	p[12] = static_cast<uint8_t>(cfg.keyint_s);
+	p[13] = static_cast<uint8_t>((cfg.stabilization ? 1 : 0) | (cfg.vbr ? 2 : 0));
+	p[14] = static_cast<uint8_t>(static_cast<int8_t>(cfg.exposure));
+	p[15] = static_cast<uint8_t>(cfg.zoom_x10);
+	p[16] = static_cast<uint8_t>(cam_len);
+	if (cam_len > 0)
+		memcpy(p + 17, cfg.camera_id.data(), cam_len);
+	return b;
+}
+
+// Cosas que el hilo de red le manda al móvil cuando toca:
+//  - un keyframe nuevo si la decodificación se atrasó y se descartaron frames;
+//  - los ajustes de OBS si han cambiado (o el móvil acaba de conectar).
 static bool sync_control(phonecam_source *s, socket_t c)
 {
 	if (!s->control_ok)
 		return true;
+
+	if (s->worker && s->worker->take_keyframe_request()) {
+		uint8_t b[pc::kHeaderSize];
+		write_header(b, pc::kKeyframeReq, 0);
+		if (!send_all(c, b, sizeof(b)))
+			return false;
+	}
+
 	const uint32_t v = s->cfg_version.load();
 	if (v == s->sent_version)
 		return true;
@@ -147,23 +211,18 @@ static bool sync_control(phonecam_source *s, socket_t c)
 		std::lock_guard<std::mutex> lock(s->cfg_mutex);
 		cfg = s->cfg;
 	}
-	uint8_t b[pc::kHeaderSize + 12] = {};
-	b[0] = 'P';
-	b[1] = 'C';
-	b[2] = pc::kVersion;
-	b[3] = pc::kControl;
-	pc::wr32(b + 8, 12);
-	uint8_t *p = b + pc::kHeaderSize;
-	p[0] = static_cast<uint8_t>(cfg.codec);
-	pc::wr16(p + 2, static_cast<uint16_t>(cfg.width));
-	pc::wr16(p + 4, static_cast<uint16_t>(cfg.height));
-	pc::wr16(p + 6, static_cast<uint16_t>(cfg.fps));
-	pc::wr32(p + 8, static_cast<uint32_t>(cfg.bitrate_kbps));
+	if (s->worker) {
+		s->worker->set_backlog_ms(cfg.backlog_ms);
+		s->worker->set_prefer_hw(cfg.hw_decode);
+	}
 
+	const std::vector<uint8_t> b = build_control(cfg);
 	s->sent_version = v;
-	blog(LOG_INFO, LOG_PREFIX "sending settings to phone: %dx%d @ %d fps, %d kbps, codec %d", cfg.width,
-	     cfg.height, cfg.fps, cfg.bitrate_kbps, cfg.codec);
-	return send_all(c, b, sizeof(b));
+	blog(LOG_INFO,
+	     LOG_PREFIX "sending settings to phone: %dx%d @ %d fps, %d kbps, codec %d, camera '%s', zoom %.1fx",
+	     cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, cfg.codec,
+	     cfg.camera_id.empty() ? "auto" : cfg.camera_id.c_str(), cfg.zoom_x10 / 10.0);
+	return send_all(c, b.data(), b.size());
 }
 
 // Lee exactamente len bytes. Devuelve false si: se cae la conexión, hay 5 s sin datos
@@ -296,6 +355,26 @@ static bool hello_ok(const phonecam_source *s, const std::vector<uint8_t> &paylo
 	return s->token.empty() || token == s->token;
 }
 
+static void store_cameras(phonecam_source *s, const std::vector<uint8_t> &payload)
+{
+	std::vector<std::pair<std::string, std::string>> list;
+	const std::string txt(payload.begin(), payload.end());
+	size_t pos = 0;
+	while (pos < txt.size()) {
+		size_t nl = txt.find('\n', pos);
+		if (nl == std::string::npos)
+			nl = txt.size();
+		const std::string line = txt.substr(pos, nl - pos);
+		pos = nl + 1;
+		const size_t tab = line.find('\t');
+		if (tab != std::string::npos && tab > 0 && tab + 1 < line.size())
+			list.emplace_back(line.substr(0, tab), line.substr(tab + 1));
+	}
+	blog(LOG_INFO, LOG_PREFIX "phone reports %zu camera(s)", list.size());
+	std::lock_guard<std::mutex> lock(s->cams_mutex);
+	s->cams = std::move(list);
+}
+
 static void handle_client(phonecam_source *s, socket_t c)
 {
 	int one = 1;
@@ -303,7 +382,14 @@ static void handle_client(phonecam_source *s, socket_t c)
 	int rcvbuf = 1 << 20;
 	setsockopt(c, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&rcvbuf), sizeof(rcvbuf));
 
-	VideoDecoder dec;
+	stream_settings cfg0;
+	{
+		std::lock_guard<std::mutex> lock(s->cfg_mutex);
+		cfg0 = s->cfg;
+	}
+	DecodeWorker worker([s](const AVFrame *fr) { output_frame(s, fr); }, cfg0.hw_decode, cfg0.backlog_ms);
+	s->worker = &worker;
+
 	std::vector<uint8_t> payload;
 	uint8_t hb[pc::kHeaderSize];
 	bool greeted = false;
@@ -344,22 +430,21 @@ static void handle_client(phonecam_source *s, socket_t c)
 			const int w = pc::rd16(&payload[2]);
 			const int hgt = pc::rd16(&payload[4]);
 			const int fps = pc::rd16(&payload[6]);
-			if (!dec.open(codec, payload.data() + 8, payload.size() - 8)) {
-				blog(LOG_ERROR, LOG_PREFIX "cannot open decoder (codec %d)", codec);
-				break;
-			}
 			blog(LOG_INFO, LOG_PREFIX "stream: codec=%d %dx%d @ %d fps", codec, w, hgt, fps);
+			worker.set_config(codec, payload.data() + 8, payload.size() - 8);
 			break;
 		}
 		case pc::kVideo:
-			if (dec.is_open())
-				dec.decode(payload.data(), payload.size(),
-					   [s](const AVFrame *fr) { output_frame(s, fr); });
+			worker.push_video(payload.data(), payload.size(), (h.flags & pc::kFlagKeyframe) != 0);
+			break;
+		case pc::kCameras:
+			store_cameras(s, payload);
 			break;
 		default: // kPing y tipos futuros: se ignoran
 			break;
 		}
 	}
+	s->worker = nullptr;
 	blog(LOG_INFO, LOG_PREFIX "phone disconnected");
 }
 
@@ -434,9 +519,19 @@ static void pc_update(void *data, obs_data_t *settings)
 	const int codec = static_cast<int>(obs_data_get_int(settings, "codec"));
 	if (codec == pc::kCodecH264 || codec == pc::kCodecHevc)
 		cfg.codec = codec;
-	const int mbps = static_cast<int>(obs_data_get_int(settings, "bitrate"));
-	if (mbps >= 1 && mbps <= 200)
-		cfg.bitrate_kbps = mbps * 1000;
+	const int kbps = static_cast<int>(obs_data_get_int(settings, "bitrate_kbps"));
+	if (kbps >= 500 && kbps <= 200000)
+		cfg.bitrate_kbps = kbps;
+
+	// Avanzado
+	cfg.camera_id = obs_data_get_string(settings, "camera");
+	cfg.zoom_x10 = std::clamp(static_cast<int>(std::lround(obs_data_get_double(settings, "zoom") * 10.0)), 10, 100);
+	cfg.stabilization = obs_data_get_bool(settings, "stabilization");
+	cfg.exposure = std::clamp(static_cast<int>(obs_data_get_int(settings, "exposure")), -12, 12);
+	cfg.keyint_s = std::clamp(static_cast<int>(obs_data_get_int(settings, "keyint")), 1, 10);
+	cfg.vbr = obs_data_get_int(settings, "bitrate_mode") == 1;
+	cfg.hw_decode = obs_data_get_bool(settings, "hw_decode");
+	cfg.backlog_ms = std::clamp(static_cast<int>(obs_data_get_int(settings, "backlog_ms")), 20, 1000);
 	{
 		std::lock_guard<std::mutex> lock(s->cfg_mutex);
 		if (!same_settings(s->cfg, cfg)) {
@@ -476,7 +571,32 @@ static void pc_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, "resolution", "1920x1080");
 	obs_data_set_default_int(settings, "fps", 30);
 	obs_data_set_default_int(settings, "codec", pc::kCodecH264);
-	obs_data_set_default_int(settings, "bitrate", 20);
+	obs_data_set_default_int(settings, "bitrate_kbps", 20000);
+
+	obs_data_set_default_bool(settings, "show_advanced", false);
+	obs_data_set_default_string(settings, "camera", "");
+	obs_data_set_default_double(settings, "zoom", 1.0);
+	obs_data_set_default_bool(settings, "stabilization", false);
+	obs_data_set_default_int(settings, "exposure", 0);
+	obs_data_set_default_int(settings, "keyint", 1);
+	obs_data_set_default_int(settings, "bitrate_mode", 0);
+	obs_data_set_default_int(settings, "backlog_ms", 100);
+	obs_data_set_default_bool(settings, "hw_decode", true);
+}
+
+static const char *const kAdvancedKeys[] = {"camera",       "zoom",       "stabilization", "exposure",
+					    "keyint",       "bitrate_mode", "backlog_ms",  "hw_decode"};
+
+// Casilla "Mostrar ajustes avanzados": enseña u oculta el resto sin recargar el diálogo.
+static bool on_advanced_toggled(obs_properties_t *props, obs_property_t *, obs_data_t *settings)
+{
+	const bool show = obs_data_get_bool(settings, "show_advanced");
+	for (const char *key : kAdvancedKeys) {
+		obs_property_t *p = obs_properties_get(props, key);
+		if (p)
+			obs_property_set_visible(p, show);
+	}
+	return true;
 }
 
 static obs_properties_t *pc_properties(void *data)
@@ -494,7 +614,7 @@ static obs_properties_t *pc_properties(void *data)
 	obs_properties_add_int(p, "port", "Port", 1024, 65535, 1);
 	obs_properties_add_text(p, "token", "Pairing token (optional)", OBS_TEXT_DEFAULT);
 
-	// Ajustes de la cámara del móvil: se envían al móvil nada más cambiarlos.
+	// --- Ajustes principales: se envían al móvil nada más cambiarlos ---
 	obs_property_t *res = obs_properties_add_list(p, "resolution", "Resolution", OBS_COMBO_TYPE_LIST,
 						      OBS_COMBO_FORMAT_STRING);
 	for (const char *r : {"1280x720", "1920x1080", "2560x1440", "3840x2160"})
@@ -513,7 +633,58 @@ static obs_properties_t *pc_properties(void *data)
 	obs_property_list_add_int(codec, "H.264 (most compatible)", pc::kCodecH264);
 	obs_property_list_add_int(codec, "HEVC / H.265 (about half the bitrate, more PC load)", pc::kCodecHevc);
 
-	obs_properties_add_int_slider(p, "bitrate", "Bitrate (Mbps)", 2, 100, 1);
+	// Igual que en los ajustes de salida de OBS: en kbps (60000 kbps = 60 Mbps).
+	obs_properties_add_int(p, "bitrate_kbps", "Bitrate (kbps)", 1000, 200000, 500);
+
+	// --- Avanzado ---
+	bool show = false;
+	std::string saved_camera;
+	if (s && s->source) {
+		obs_data_t *st = obs_source_get_settings(s->source);
+		show = obs_data_get_bool(st, "show_advanced");
+		saved_camera = obs_data_get_string(st, "camera");
+		obs_data_release(st);
+	}
+
+	obs_property_t *adv = obs_properties_add_bool(p, "show_advanced", "Show advanced settings");
+	obs_property_set_modified_callback(adv, on_advanced_toggled);
+
+	obs_property_t *cam = obs_properties_add_list(p, "camera", "Phone camera (connect the phone first)",
+						      OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(cam, "Auto (main back camera)", "");
+	bool saved_listed = saved_camera.empty();
+	if (s) {
+		std::lock_guard<std::mutex> lock(s->cams_mutex);
+		for (const auto &c : s->cams) {
+			obs_property_list_add_string(cam, c.second.c_str(), c.first.c_str());
+			if (c.first == saved_camera)
+				saved_listed = true;
+		}
+	}
+	if (!saved_listed) {
+		const std::string label = "Camera id " + saved_camera + " (saved; phone not connected)";
+		obs_property_list_add_string(cam, label.c_str(), saved_camera.c_str());
+	}
+
+	obs_properties_add_float_slider(p, "zoom", "Zoom (x)", 1.0, 10.0, 0.1);
+	obs_properties_add_bool(p, "stabilization", "Stabilization (adds a little latency and crops the image)");
+	obs_properties_add_int_slider(p, "exposure", "Exposure compensation (steps, usually 1/3 EV)", -12, 12, 1);
+	obs_properties_add_int_slider(p, "keyint", "Keyframe interval (seconds)", 1, 10, 1);
+
+	obs_property_t *mode = obs_properties_add_list(p, "bitrate_mode", "Bitrate mode", OBS_COMBO_TYPE_LIST,
+						       OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(mode, "CBR (constant, steadier over Wi-Fi)", 0);
+	obs_property_list_add_int(mode, "VBR (variable, better quality, less steady)", 1);
+
+	obs_properties_add_int_slider(p, "backlog_ms", "Max decoder backlog (ms): lower = less delay, more drops", 20,
+				      500, 10);
+	obs_properties_add_bool(p, "hw_decode", "Hardware decoding (GPU)");
+
+	for (const char *key : kAdvancedKeys) {
+		obs_property_t *prop = obs_properties_get(p, key);
+		if (prop)
+			obs_property_set_visible(prop, show);
+	}
 	return p;
 }
 
