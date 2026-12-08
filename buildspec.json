@@ -33,11 +33,11 @@
     },
     "platformConfig": {
         "macos": {
-            "bundleId": "com.example.plugintemplate-for-obs"
+            "bundleId": "com.apexlab.phonecam"
         }
     },
-    "name": "plugintemplate-for-obs",
-    "displayName": "Plugin Template for OBS",
+    "name": "phonecam",
+    "displayName": "PhoneCam",
     "version": "1.0.0",
     "author": "Your Name Here",
     "website": "https://example.com",

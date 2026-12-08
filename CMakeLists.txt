@@ -34,22 +34,10 @@ if(ENABLE_QT)
   )
 endif()
 
-# ---------------------------------------------------------------------------
-# Cambios para el CMakeLists.txt de obs-plugintemplate (https://github.com/obsproject/obs-plugintemplate)
-#
-# 1) Copia la carpeta plugin/src/ de este proyecto sobre src/ de la plantilla
-#    (y NO compiles el plugin-main.c original de la plantilla).
-# 2) En su CMakeLists.txt, sustituye la línea
-#        target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c)
-#    por el bloque de abajo. Si tu versión de la plantilla ya añade src/plugin-support.c,
-#    déjalo como está.
-# ---------------------------------------------------------------------------
+# --- PhoneCam ---------------------------------------------------------------
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.cpp src/video-decoder.cpp)
 
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE
-  src/plugin-main.cpp
-  src/video-decoder.cpp)
-
-# FFmpeg: lo trae el paquete de dependencias de OBS que descarga la plantilla (.deps/).
+# FFmpeg: viene en el paquete de dependencias de OBS que descarga la plantilla (.deps/).
 find_path(PC_AVCODEC_INCLUDE_DIR libavcodec/avcodec.h REQUIRED)
 find_library(PC_AVCODEC_LIB avcodec REQUIRED)
 find_library(PC_AVUTIL_LIB avutil REQUIRED)
@@ -59,9 +47,30 @@ target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ${PC_AVCODEC_LIB} ${PC_AVUTI
 
 if(WIN32)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ws2_32)
+
+  # El plugin lleva SU PROPIA copia de FFmpeg junto al .dll. Así no depende de la versión de
+  # FFmpeg que traiga cada OBS (error 126 "falta una librería" al actualizar OBS).
+  get_filename_component(_pc_lib_dir "${PC_AVCODEC_LIB}" DIRECTORY)
+  get_filename_component(_pc_deps_root "${_pc_lib_dir}" DIRECTORY)
+  file(
+    GLOB PC_BUNDLED_DLLS
+    "${_pc_deps_root}/bin/avcodec-*.dll"
+    "${_pc_deps_root}/bin/avutil-*.dll"
+    "${_pc_deps_root}/bin/swresample-*.dll"
+    "${_pc_deps_root}/bin/libx264-*.dll"
+    "${_pc_deps_root}/bin/zlib.dll"
+  )
+  list(LENGTH PC_BUNDLED_DLLS _pc_dll_count)
+  if(_pc_dll_count LESS 5)
+    message(FATAL_ERROR "Faltan DLL de FFmpeg para empaquetar (${_pc_dll_count}/5) en ${_pc_deps_root}/bin")
+  endif()
+  install(FILES ${PC_BUNDLED_DLLS} DESTINATION "${CMAKE_PROJECT_NAME}/bin/64bit")
 endif()
 
-set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+set_target_properties(
+  ${CMAKE_PROJECT_NAME}
+  PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON
+)
 
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
