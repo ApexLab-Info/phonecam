@@ -525,7 +525,7 @@ static void pc_update(void *data, obs_data_t *settings)
 
 	// Avanzado
 	cfg.camera_id = obs_data_get_string(settings, "camera");
-	cfg.zoom_x10 = std::clamp(static_cast<int>(std::lround(obs_data_get_double(settings, "zoom") * 10.0)), 10, 100);
+	cfg.zoom_x10 = std::clamp(static_cast<int>(std::lround(obs_data_get_double(settings, "zoom") * 10.0)), 5, 100);
 	cfg.stabilization = obs_data_get_bool(settings, "stabilization");
 	cfg.exposure = std::clamp(static_cast<int>(obs_data_get_int(settings, "exposure")), -12, 12);
 	cfg.keyint_s = std::clamp(static_cast<int>(obs_data_get_int(settings, "keyint")), 1, 10);
@@ -666,7 +666,7 @@ static obs_properties_t *pc_properties(void *data)
 		obs_property_list_add_string(cam, label.c_str(), saved_camera.c_str());
 	}
 
-	obs_properties_add_float_slider(p, "zoom", "Zoom (x)", 1.0, 10.0, 0.1);
+	obs_properties_add_float_slider(p, "zoom", "Zoom (x)  [0.5-0.6 = ultra-wide if the phone supports it]", 0.5, 10.0, 0.1);
 	obs_properties_add_bool(p, "stabilization", "Stabilization (adds a little latency and crops the image)");
 	obs_properties_add_int_slider(p, "exposure", "Exposure compensation (steps, usually 1/3 EV)", -12, 12, 1);
 	obs_properties_add_int_slider(p, "keyint", "Keyframe interval (seconds)", 1, 10, 1);
